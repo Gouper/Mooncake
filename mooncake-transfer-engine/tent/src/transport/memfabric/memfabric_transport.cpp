@@ -38,15 +38,6 @@ const std::string* findGvaDescriptor(const BufferDesc& buffer) {
     return &attr->second;
 }
 
-bool canStageHostRdmaSlice() {
-    const char* size = std::getenv("MF_HYBM_RDMA_SWAP_SPACE_SIZE");
-    if (!size) size = std::getenv("HYBM_RDMA_SWAP_SPACE_SIZE");
-    if (!size || !*size) return true;
-    // HyBM sizes its swap buffer in MiB. It must fit one full TENT slice.
-    constexpr auto slice_mib = kRegistrationAlignment / (1ULL << 20);
-    return std::strtoull(size, nullptr, 10) >= slice_mib;
-}
-
 bool isHostBuffer(const BufferDesc& desc) {
     if (desc.location != kWildcardLocation) {
         return desc.location == "cpu" || desc.location.rfind("cpu:", 0) == 0;
@@ -249,8 +240,7 @@ Status MemFabricTransport::loadConfig(const std::shared_ptr<Config>& conf) {
             "Invalid data_op_type: " + config_.data_op_type_str + LOC_MARK);
     }
     stage_store_host_buffers_ =
-        store && config_.data_op_type == SMEMB_DATA_OP_HOST_RDMA &&
-        canStageHostRdmaSlice();
+        store && config_.data_op_type == SMEMB_DATA_OP_HOST_RDMA;
     LOG(INFO) << "data_op_type=" << config_.data_op_type_str
               << ", store_te_init=" << store;
 

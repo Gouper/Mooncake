@@ -638,8 +638,6 @@ class MemFabricTransportTest : public ::testing::Test {
    protected:
     void SetUp() override {
         unsetenv("MF_STORE_PROTOCOL");
-        unsetenv("MF_HYBM_RDMA_SWAP_SPACE_SIZE");
-        unsetenv("HYBM_RDMA_SWAP_SPACE_SIZE");
         ResetAcl();
         g_state = std::make_shared<MockMemFabricState>();
         state_ = g_state;
@@ -678,8 +676,6 @@ class MemFabricTransportTest : public ::testing::Test {
         g_state.reset();
         unsetenv("MF_PROTOCOL");
         unsetenv("MF_STORE_PROTOCOL");
-        unsetenv("MF_HYBM_RDMA_SWAP_SPACE_SIZE");
-        unsetenv("HYBM_RDMA_SWAP_SPACE_SIZE");
     }
 
     Status Initialize(MemFabricTransport& transport) {
@@ -1072,8 +1068,6 @@ TEST_F(MemFabricTransportTest, HostRdmaStoreSkipsOnlyLocalHostRegistration) {
 }
 
 TEST_F(MemFabricTransportTest, HostRdmaStoreRegistersDeviceInMixedLocalBatch) {
-    ASSERT_EQ(setenv("HYBM_RDMA_SWAP_SPACE_SIZE", "0", 1), 0);
-    ASSERT_EQ(setenv("MF_HYBM_RDMA_SWAP_SPACE_SIZE", "2", 1), 0);
     ASSERT_TRUE(Install("host_rdma", true).ok());
     MemoryOptions options;
     options.perm = kLocalReadWrite;
@@ -1099,34 +1093,19 @@ TEST_F(MemFabricTransportTest, HostRdmaStoreRegistersDeviceInMixedLocalBatch) {
     EXPECT_EQ(state_->deregister_mem_calls, 1);
 }
 
-TEST_F(MemFabricTransportTest, HostRdmaRegistersLocalHostWithoutStaging) {
+TEST_F(MemFabricTransportTest, HostRdmaRegistersLocalHostOutsideStore) {
+    ASSERT_TRUE(Install("host_rdma").ok());
     MemoryOptions options;
     options.perm = kLocalReadWrite;
-    struct Case {
-        bool store;
-        const char* variable;
-        const char* size;
-    };
-    for (const auto& test : {Case{false, "MF_HYBM_RDMA_SWAP_SPACE_SIZE", "2"},
-                             Case{true, "MF_HYBM_RDMA_SWAP_SPACE_SIZE", "0"},
-                             Case{true, "HYBM_RDMA_SWAP_SPACE_SIZE", "1"}}) {
-        SCOPED_TRACE(test.size);
-        InstallMockApi();
-        ASSERT_EQ(setenv(test.variable, test.size, 1), 0);
-        ASSERT_TRUE(Install("host_rdma", test.store).ok());
-        const int registered = state_->register_mem_calls;
-        BufferDesc host{};
-        host.addr = 0x200000ULL * (registered + 1);
-        host.length = 4096;
-        host.location = "cpu:0";
-        host.permission = options.perm;
-        ASSERT_TRUE(transport_->addMemoryBuffer(host, options).ok());
-        EXPECT_EQ(state_->register_mem_calls, registered + 1);
-        ASSERT_TRUE(transport_->removeMemoryBuffer(host).ok());
-        EXPECT_EQ(state_->deregister_mem_calls, registered + 1);
-        ASSERT_TRUE(transport_->uninstall().ok());
-        unsetenv(test.variable);
-    }
+    BufferDesc host{};
+    host.addr = 0x201000;
+    host.length = 4096;
+    host.location = "cpu:0";
+    host.permission = options.perm;
+    ASSERT_TRUE(transport_->addMemoryBuffer(host, options).ok());
+    EXPECT_EQ(state_->register_mem_calls, 1);
+    ASSERT_TRUE(transport_->removeMemoryBuffer(host).ok());
+    EXPECT_EQ(state_->deregister_mem_calls, 1);
 }
 
 TEST_F(MemFabricTransportTest, InstallSucceeds) {
