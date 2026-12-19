@@ -239,7 +239,7 @@ Status MemFabricTransport::loadConfig(const std::shared_ptr<Config>& conf) {
         return Status::InvalidArgument(
             "Invalid data_op_type: " + config_.data_op_type_str + LOC_MARK);
     }
-    stage_store_host_buffers_ =
+    allow_store_host_fallback_ =
         store && config_.data_op_type == SMEMB_DATA_OP_HOST_RDMA;
     LOG(INFO) << "data_op_type=" << config_.data_op_type_str
               << ", store_te_init=" << store;
@@ -997,31 +997,31 @@ Status MemFabricTransport::addMemoryBuffer(std::vector<BufferDesc>& desc_list,
         return Status::OK();
     }
 
-    std::vector<std::pair<uint64_t, uint64_t>> ranges;
+    struct RegistrationRange {
+        uint64_t begin;
+        uint64_t end;
+        bool allow_staging;
+    };
+    const bool local_host_rdma =
+        allow_store_host_fallback_ && options.perm == kLocalReadWrite;
+    std::vector<RegistrationRange> ranges;
     ranges.reserve(desc_list.size());
     for (const auto& desc : desc_list) {
-        uint64_t begin, end;
+        uint64_t begin = 0, end = 0;
         CHECK_STATUS(alignedBufferRange(desc, begin, end));
-        // Store-local host buffers use MemFabric's staging path. Only the
-        // logical TENT registration is needed for these buffers.
-        if (stage_store_host_buffers_ && options.perm == kLocalReadWrite &&
-            isHostBuffer(desc)) {
-            LOG_FIRST_N(INFO, 1)
-                << "MemFabric host_rdma: staging Store-local host buffer, "
-                << "bytes=" << desc.length << ", location=" << desc.location;
-            continue;
-        }
-        ranges.emplace_back(begin, end);
+        ranges.push_back({begin, end, local_host_rdma && isHostBuffer(desc)});
     }
 
     // Restore native batch coalescing before subtracting existing MRs.
     // Do not merge merely adjacent ranges: they may be separate allocations.
-    std::sort(ranges.begin(), ranges.end());
+    std::sort(ranges.begin(), ranges.end(),
+              [](const auto& a, const auto& b) { return a.begin < b.begin; });
     size_t merged_count = 0;
     for (const auto& range : ranges) {
-        if (merged_count > 0 && range.first < ranges[merged_count - 1].second) {
-            ranges[merged_count - 1].second =
-                std::max(ranges[merged_count - 1].second, range.second);
+        if (merged_count > 0 && range.begin < ranges[merged_count - 1].end) {
+            auto& merged = ranges[merged_count - 1];
+            merged.end = std::max(merged.end, range.end);
+            merged.allow_staging &= range.allow_staging;
         } else {
             ranges[merged_count++] = range;
         }
@@ -1030,7 +1030,7 @@ Status MemFabricTransport::addMemoryBuffer(std::vector<BufferDesc>& desc_list,
 
     size_t registered_gaps = 0;
     for (size_t range_index = 0; range_index < ranges.size(); ++range_index) {
-        const auto [begin, end] = ranges[range_index];
+        const auto [begin, end, allow_staging] = ranges[range_index];
         auto cursor = begin;
         auto it = registered_ranges_.upper_bound(cursor);
         if (it != registered_ranges_.begin()) --it;
@@ -1045,6 +1045,16 @@ Status MemFabricTransport::addMemoryBuffer(std::vector<BufferDesc>& desc_list,
                 it == registered_ranges_.end() ? end : std::min(end, it->first);
             const auto ret = MemFabricUnderApi::SmemTransRegisterMem(
                 handle_, reinterpret_cast<void*>(cursor), gap_end - cursor, 0);
+            if (ret != 0 && allow_staging) {
+                LOG_FIRST_N(WARNING, 1)
+                    << "MemFabric host_rdma: SmemTransRegisterMem failed, ret="
+                    << ret << ", gap_begin=" << cursor
+                    << ", gap_end=" << gap_end
+                    << ", allowing MemFabric staging for Store-local host "
+                       "memory";
+                cursor = gap_end;
+                continue;
+            }
             if (ret != 0) {
                 LOG(ERROR) << "SmemTransRegisterMem failed, ret=" << ret
                            << ", protocol=" << config_.data_op_type_str
@@ -1079,10 +1089,15 @@ Status MemFabricTransport::removeMemoryBuffer(BufferDesc& desc) {
         return gva_->unpublish(reinterpret_cast<void*>(desc.addr), desc.length);
     }
     if (!handle_) return Status::OK();
-    if (desc.permission == kLocalReadWrite &&
-        (config_.data_op_type == SMEMB_DATA_OP_SDMA ||
-         (stage_store_host_buffers_ && isHostBuffer(desc))))
-        return Status::OK();
+    if (desc.permission == kLocalReadWrite) {
+        if (config_.data_op_type == SMEMB_DATA_OP_SDMA) return Status::OK();
+        if (allow_store_host_fallback_ && isHostBuffer(desc)) {
+            // A staged gap has no native registration at the logical address.
+            auto it = registered_ranges_.upper_bound(desc.addr);
+            if (it == registered_ranges_.begin() || (--it)->second <= desc.addr)
+                return Status::OK();
+        }
+    }
     CHECK_STATUS(bindDevice());
 
     // SMEM's deregistration currently retains the native MR until destruction;

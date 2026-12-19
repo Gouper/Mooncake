@@ -1041,7 +1041,7 @@ TEST_F(MemFabricTransportTest, FirstLocalSdmaBatchSkipsNativeRegistration) {
         EXPECT_EQ(buffer.transports, (std::vector<TransportType>{MEMFABRIC}));
 }
 
-TEST_F(MemFabricTransportTest, HostRdmaStoreSkipsOnlyLocalHostRegistration) {
+TEST_F(MemFabricTransportTest, HostRdmaStoreFallsBackOnlyForLocalHost) {
     ASSERT_TRUE(Configure("host_rdma", true).ok());
     MemoryOptions options;
     options.perm = kLocalReadWrite;
@@ -1050,24 +1050,31 @@ TEST_F(MemFabricTransportTest, HostRdmaStoreSkipsOnlyLocalHostRegistration) {
     host.length = 4096;
     host.location = "cpu:0";
     host.permission = options.perm;
+    auto global = host;
+    global.permission = kGlobalReadWrite;
 
+    state_->register_mem_ret = -9;
     ASSERT_TRUE(transport_->addMemoryBuffer(host, options).ok());
     EXPECT_FALSE(PublishedEndpoint().empty());
     EXPECT_EQ(host.transports, (std::vector<TransportType>{MEMFABRIC}));
     EXPECT_EQ(host.transport_attrs.count(MEMFABRIC), 1u);
-    EXPECT_EQ(state_->register_mem_calls, 0);
+    EXPECT_EQ(state_->register_mem_calls, 1);
+    EXPECT_TRUE(state_->registered_addrs.empty());
     EXPECT_EQ(state_->batch_register_mem_calls, 0);
     ASSERT_TRUE(transport_->removeMemoryBuffer(host).ok());
     EXPECT_EQ(state_->deregister_mem_calls, 0);
 
-    host.permission = kGlobalReadWrite;
-    ASSERT_TRUE(transport_->addMemoryBuffer(host, MemoryOptions{}).ok());
-    EXPECT_EQ(state_->register_mem_calls, 1);
-    ASSERT_TRUE(transport_->removeMemoryBuffer(host).ok());
+    EXPECT_FALSE(transport_->addMemoryBuffer(global, MemoryOptions{}).ok());
+    EXPECT_EQ(state_->register_mem_calls, 2);
+    EXPECT_TRUE(global.transports.empty());
+    state_->register_mem_ret = 0;
+    ASSERT_TRUE(transport_->addMemoryBuffer(global, MemoryOptions{}).ok());
+    EXPECT_EQ(state_->register_mem_calls, 3);
+    ASSERT_TRUE(transport_->removeMemoryBuffer(global).ok());
     EXPECT_EQ(state_->deregister_mem_calls, 1);
 }
 
-TEST_F(MemFabricTransportTest, HostRdmaStoreRegistersDeviceInMixedLocalBatch) {
+TEST_F(MemFabricTransportTest, HostRdmaStorePrefersNativeRegistration) {
     ASSERT_TRUE(Install("host_rdma", true).ok());
     MemoryOptions options;
     options.perm = kLocalReadWrite;
@@ -1083,14 +1090,73 @@ TEST_F(MemFabricTransportTest, HostRdmaStoreRegistersDeviceInMixedLocalBatch) {
         buffer.permission = options.perm;
     }
 
+    state_->fail_register_call = 3;
     ASSERT_TRUE(transport_->addMemoryBuffer(buffers, options).ok());
+    EXPECT_EQ(state_->register_mem_calls, 3);
     EXPECT_EQ(state_->registered_addrs,
-              (std::vector<void*>{reinterpret_cast<void*>(0x400000)}));
+              (std::vector<void*>{reinterpret_cast<void*>(0x200000),
+                                  reinterpret_cast<void*>(0x400000)}));
     for (auto& buffer : buffers) {
         EXPECT_EQ(buffer.transports, (std::vector<TransportType>{MEMFABRIC}));
         ASSERT_TRUE(transport_->removeMemoryBuffer(buffer).ok());
     }
-    EXPECT_EQ(state_->deregister_mem_calls, 1);
+    EXPECT_EQ(state_->deregister_mem_calls, 2);
+}
+
+TEST_F(MemFabricTransportTest, HostRdmaStoreRejectsDeviceRegistrationFailure) {
+    ASSERT_TRUE(Install("host_rdma", true).ok());
+    MemoryOptions options;
+    options.perm = kLocalReadWrite;
+    std::vector<BufferDesc> buffers(2);
+    buffers[0].addr = 0x201000;
+    buffers[0].location = "cpu";
+    buffers[1].addr = 0x401000;
+    buffers[1].location = "npu:0";
+    for (auto& buffer : buffers) {
+        buffer.length = 4096;
+        buffer.permission = options.perm;
+    }
+
+    state_->fail_register_call = 2;
+    EXPECT_FALSE(transport_->addMemoryBuffer(buffers, options).ok());
+    EXPECT_EQ(state_->register_mem_calls, 2);
+    for (const auto& buffer : buffers) {
+        EXPECT_TRUE(buffer.transports.empty());
+        EXPECT_TRUE(buffer.transport_attrs.empty());
+    }
+}
+
+TEST_F(MemFabricTransportTest, HostRdmaStoreRetriesOnlyUnregisteredGap) {
+    ASSERT_TRUE(Install("host_rdma", true).ok());
+    BufferDesc existing{};
+    existing.addr = 0x400000;
+    existing.length = 0x200000;
+    existing.location = "cpu";
+    ASSERT_TRUE(transport_->addMemoryBuffer(existing, MemoryOptions{}).ok());
+
+    MemoryOptions options;
+    options.perm = kLocalReadWrite;
+    BufferDesc local{};
+    local.addr = 0x200000;
+    local.length = 0x600000;
+    local.location = "cpu";
+    local.permission = options.perm;
+    auto global = local;
+    global.permission = kGlobalReadWrite;
+    state_->fail_register_call = 3;
+    ASSERT_TRUE(transport_->addMemoryBuffer(local, options).ok());
+    EXPECT_EQ(state_->register_mem_calls, 3);
+    EXPECT_EQ(local.transports, (std::vector<TransportType>{MEMFABRIC}));
+    ASSERT_TRUE(transport_->removeMemoryBuffer(local).ok());
+
+    ASSERT_TRUE(transport_->addMemoryBuffer(global, MemoryOptions{}).ok());
+    EXPECT_EQ(state_->register_mem_calls, 4);
+    EXPECT_EQ(state_->registered_addrs,
+              (std::vector<void*>{reinterpret_cast<void*>(0x400000),
+                                  reinterpret_cast<void*>(0x200000),
+                                  reinterpret_cast<void*>(0x600000)}));
+    EXPECT_EQ(state_->registered_sizes,
+              (std::vector<size_t>{0x200000, 0x200000, 0x200000}));
 }
 
 TEST_F(MemFabricTransportTest, HostRdmaRegistersLocalHostOutsideStore) {
@@ -1102,8 +1168,11 @@ TEST_F(MemFabricTransportTest, HostRdmaRegistersLocalHostOutsideStore) {
     host.length = 4096;
     host.location = "cpu:0";
     host.permission = options.perm;
+    state_->fail_register_call = 1;
+    EXPECT_FALSE(transport_->addMemoryBuffer(host, options).ok());
+    EXPECT_TRUE(host.transports.empty());
     ASSERT_TRUE(transport_->addMemoryBuffer(host, options).ok());
-    EXPECT_EQ(state_->register_mem_calls, 1);
+    EXPECT_EQ(state_->register_mem_calls, 2);
     ASSERT_TRUE(transport_->removeMemoryBuffer(host).ok());
     EXPECT_EQ(state_->deregister_mem_calls, 1);
 }
@@ -1342,8 +1411,11 @@ TEST_F(MemFabricTransportTest, HostUrmaStoreRegistersLocalHostBuffer) {
     host.length = 4096;
     host.location = "cpu:0";
     host.permission = options.perm;
+    state_->fail_register_call = 1;
+    EXPECT_FALSE(transport_->addMemoryBuffer(host, options).ok());
+    EXPECT_TRUE(host.transports.empty());
     ASSERT_TRUE(transport_->addMemoryBuffer(host, options).ok());
-    EXPECT_EQ(state_->register_mem_calls, 1);
+    EXPECT_EQ(state_->register_mem_calls, 2);
     ASSERT_TRUE(transport_->removeMemoryBuffer(host).ok());
     EXPECT_EQ(state_->deregister_mem_calls, 1);
 }
