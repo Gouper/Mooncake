@@ -636,6 +636,8 @@ class MemFabricTransportTest : public ::testing::Test {
    protected:
     void SetUp() override {
         unsetenv("MF_STORE_PROTOCOL");
+        unsetenv("MF_HYBM_RDMA_SWAP_SPACE_SIZE");
+        unsetenv("HYBM_RDMA_SWAP_SPACE_SIZE");
         ResetAcl();
         g_state = std::make_shared<MockMemFabricState>();
         state_ = g_state;
@@ -674,6 +676,8 @@ class MemFabricTransportTest : public ::testing::Test {
         g_state.reset();
         unsetenv("MF_PROTOCOL");
         unsetenv("MF_STORE_PROTOCOL");
+        unsetenv("MF_HYBM_RDMA_SWAP_SPACE_SIZE");
+        unsetenv("HYBM_RDMA_SWAP_SPACE_SIZE");
     }
 
     Status Initialize(MemFabricTransport& transport) {
@@ -1037,6 +1041,90 @@ TEST_F(MemFabricTransportTest, FirstLocalSdmaBatchSkipsNativeRegistration) {
     EXPECT_EQ(state_->batch_register_mem_calls, 0);
     for (const auto& buffer : buffers)
         EXPECT_EQ(buffer.transports, (std::vector<TransportType>{MEMFABRIC}));
+}
+
+TEST_F(MemFabricTransportTest, HostRdmaStoreSkipsOnlyLocalHostRegistration) {
+    ASSERT_TRUE(Configure("host_rdma", true).ok());
+    MemoryOptions options;
+    options.perm = kLocalReadWrite;
+    BufferDesc host{};
+    host.addr = 0x201000;
+    host.length = 4096;
+    host.location = "cpu:0";
+    host.permission = options.perm;
+
+    ASSERT_TRUE(transport_->addMemoryBuffer(host, options).ok());
+    EXPECT_FALSE(PublishedEndpoint().empty());
+    EXPECT_EQ(host.transports, (std::vector<TransportType>{MEMFABRIC}));
+    EXPECT_EQ(host.transport_attrs.count(MEMFABRIC), 1u);
+    EXPECT_EQ(state_->register_mem_calls, 0);
+    EXPECT_EQ(state_->batch_register_mem_calls, 0);
+    ASSERT_TRUE(transport_->removeMemoryBuffer(host).ok());
+    EXPECT_EQ(state_->deregister_mem_calls, 0);
+
+    host.permission = kGlobalReadWrite;
+    ASSERT_TRUE(transport_->addMemoryBuffer(host, MemoryOptions{}).ok());
+    EXPECT_EQ(state_->register_mem_calls, 1);
+    ASSERT_TRUE(transport_->removeMemoryBuffer(host).ok());
+    EXPECT_EQ(state_->deregister_mem_calls, 1);
+}
+
+TEST_F(MemFabricTransportTest, HostRdmaStoreRegistersDeviceInMixedLocalBatch) {
+    ASSERT_EQ(setenv("HYBM_RDMA_SWAP_SPACE_SIZE", "0", 1), 0);
+    ASSERT_EQ(setenv("MF_HYBM_RDMA_SWAP_SPACE_SIZE", "2", 1), 0);
+    ASSERT_TRUE(Install("host_rdma", true).ok());
+    MemoryOptions options;
+    options.perm = kLocalReadWrite;
+    std::vector<BufferDesc> buffers(3);
+    buffers[0].addr = 0x201000;
+    buffers[0].location = "cpu:0";
+    buffers[1].addr = 0x401000;
+    buffers[1].location = "npu:0";
+    buffers[2].addr = 0x601000;
+    buffers[2].location = kWildcardLocation;
+    for (auto& buffer : buffers) {
+        buffer.length = 4096;
+        buffer.permission = options.perm;
+    }
+
+    ASSERT_TRUE(transport_->addMemoryBuffer(buffers, options).ok());
+    EXPECT_EQ(state_->registered_addrs,
+              (std::vector<void*>{reinterpret_cast<void*>(0x400000)}));
+    for (auto& buffer : buffers) {
+        EXPECT_EQ(buffer.transports, (std::vector<TransportType>{MEMFABRIC}));
+        ASSERT_TRUE(transport_->removeMemoryBuffer(buffer).ok());
+    }
+    EXPECT_EQ(state_->deregister_mem_calls, 1);
+}
+
+TEST_F(MemFabricTransportTest, HostRdmaRegistersLocalHostWithoutStaging) {
+    MemoryOptions options;
+    options.perm = kLocalReadWrite;
+    struct Case {
+        bool store;
+        const char* variable;
+        const char* size;
+    };
+    for (const auto& test : {Case{false, "MF_HYBM_RDMA_SWAP_SPACE_SIZE", "2"},
+                             Case{true, "MF_HYBM_RDMA_SWAP_SPACE_SIZE", "0"},
+                             Case{true, "HYBM_RDMA_SWAP_SPACE_SIZE", "1"}}) {
+        SCOPED_TRACE(test.size);
+        InstallMockApi();
+        ASSERT_EQ(setenv(test.variable, test.size, 1), 0);
+        ASSERT_TRUE(Install("host_rdma", test.store).ok());
+        const int registered = state_->register_mem_calls;
+        BufferDesc host{};
+        host.addr = 0x200000ULL * (registered + 1);
+        host.length = 4096;
+        host.location = "cpu:0";
+        host.permission = options.perm;
+        ASSERT_TRUE(transport_->addMemoryBuffer(host, options).ok());
+        EXPECT_EQ(state_->register_mem_calls, registered + 1);
+        ASSERT_TRUE(transport_->removeMemoryBuffer(host).ok());
+        EXPECT_EQ(state_->deregister_mem_calls, registered + 1);
+        ASSERT_TRUE(transport_->uninstall().ok());
+        unsetenv(test.variable);
+    }
 }
 
 TEST_F(MemFabricTransportTest, InstallSucceeds) {

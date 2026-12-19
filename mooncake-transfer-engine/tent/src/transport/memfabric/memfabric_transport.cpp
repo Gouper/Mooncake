@@ -38,6 +38,28 @@ const std::string* findGvaDescriptor(const BufferDesc& buffer) {
     return &attr->second;
 }
 
+bool canStageHostRdmaSlice() {
+    const char* size = std::getenv("MF_HYBM_RDMA_SWAP_SPACE_SIZE");
+    if (!size) size = std::getenv("HYBM_RDMA_SWAP_SPACE_SIZE");
+    if (!size || !*size) return true;
+    // HyBM sizes its swap buffer in MiB. It must fit one full TENT slice.
+    constexpr auto slice_mib = kRegistrationAlignment / (1ULL << 20);
+    return std::strtoull(size, nullptr, 10) >= slice_mib;
+}
+
+bool isHostBuffer(const BufferDesc& desc) {
+    if (desc.location != kWildcardLocation) {
+        return desc.location == "cpu" || desc.location.rfind("cpu:", 0) == 0;
+    }
+    aclrtPtrAttributes attributes{};
+    if (aclrtPointerGetAttributes(reinterpret_cast<void*>(desc.addr),
+                                  &attributes) != ACL_SUCCESS) {
+        return false;
+    }
+    return attributes.location.type == ACL_MEM_LOCATION_TYPE_HOST ||
+           attributes.location.type == ACL_MEM_LOCATION_TYPE_HOST_NUMA;
+}
+
 Status alignedBufferRange(const BufferDesc& desc, uint64_t& begin,
                           uint64_t& end) {
     constexpr auto mask = kRegistrationAlignment - 1;
@@ -225,6 +247,9 @@ Status MemFabricTransport::loadConfig(const std::shared_ptr<Config>& conf) {
         return Status::InvalidArgument(
             "Invalid data_op_type: " + config_.data_op_type_str + LOC_MARK);
     }
+    stage_store_host_buffers_ =
+        store && config_.data_op_type == SMEMB_DATA_OP_HOST_RDMA &&
+        canStageHostRdmaSlice();
     LOG(INFO) << "data_op_type=" << config_.data_op_type_str
               << ", store_te_init=" << store;
 
@@ -981,10 +1006,22 @@ Status MemFabricTransport::addMemoryBuffer(std::vector<BufferDesc>& desc_list,
         return Status::OK();
     }
 
-    std::vector<std::pair<uint64_t, uint64_t>> ranges(desc_list.size());
-    for (size_t i = 0; i < desc_list.size(); ++i)
-        CHECK_STATUS(alignedBufferRange(desc_list[i], ranges[i].first,
-                                        ranges[i].second));
+    std::vector<std::pair<uint64_t, uint64_t>> ranges;
+    ranges.reserve(desc_list.size());
+    for (const auto& desc : desc_list) {
+        uint64_t begin, end;
+        CHECK_STATUS(alignedBufferRange(desc, begin, end));
+        // Store-local host buffers use MemFabric's staging path. Only the
+        // logical TENT registration is needed for these buffers.
+        if (stage_store_host_buffers_ && options.perm == kLocalReadWrite &&
+            isHostBuffer(desc)) {
+            LOG_FIRST_N(INFO, 1)
+                << "MemFabric host_rdma: staging Store-local host buffer, "
+                << "bytes=" << desc.length << ", location=" << desc.location;
+            continue;
+        }
+        ranges.emplace_back(begin, end);
+    }
 
     // Restore native batch coalescing before subtracting existing MRs.
     // Do not merge merely adjacent ranges: they may be separate allocations.
@@ -1051,8 +1088,9 @@ Status MemFabricTransport::removeMemoryBuffer(BufferDesc& desc) {
         return gva_->unpublish(reinterpret_cast<void*>(desc.addr), desc.length);
     }
     if (!handle_) return Status::OK();
-    if (config_.data_op_type == SMEMB_DATA_OP_SDMA &&
-        desc.permission == kLocalReadWrite)
+    if (desc.permission == kLocalReadWrite &&
+        (config_.data_op_type == SMEMB_DATA_OP_SDMA ||
+         (stage_store_host_buffers_ && isHostBuffer(desc))))
         return Status::OK();
     CHECK_STATUS(bindDevice());
 

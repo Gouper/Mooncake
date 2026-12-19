@@ -124,6 +124,7 @@ class MemFabricTransport : public Transport {
         registered_ranges_;  // [begin, end), guarded by inflight_mu_
 
     bool installed_{false};
+    bool stage_store_host_buffers_{false};
     smem_trans_t handle_{nullptr};
     std::shared_ptr<ControlService> metadata_;
     std::string local_segment_name_;
